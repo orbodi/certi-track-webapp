@@ -287,12 +287,21 @@ cmd_deploy() {
 
     step "Contrôles préalables"
     git rev-parse --git-dir >/dev/null 2>&1 || die "Ce dossier n'est pas un dépôt git"
-    if [ -n "$(git status --porcelain --untracked-files=no)" ] && (( force == 0 )); then
-        git status --short --untracked-files=no
+    # core.fileMode=false : un simple chmod (droits d'exécution) n'est pas une modification
+    local dirty
+    dirty=$(git -c core.fileMode=false status --porcelain --untracked-files=no)
+    if [ -n "$dirty" ] && (( pull == 0 )); then
+        warn "Fichiers modifiés localement : ils sont déployés tels quels (--no-pull)"
+    elif [ -n "$dirty" ] && (( force == 0 )); then
+        git -c core.fileMode=false status --short --untracked-files=no
+        echo
+        echo "  Pour voir la nature des changements (droits, fins de ligne ou vrai contenu) :"
+        echo "    git diff --stat        # tout"
+        echo "    git diff -w --stat     # en ignorant espaces et fins de ligne"
         die "Fichiers modifiés localement sur le serveur. Les committer/annuler, ou relancer avec --force."
     fi
     ensure_gitignore
-    ok "Dépôt propre, branche $(git rev-parse --abbrev-ref HEAD)"
+    ok "Branche $(git rev-parse --abbrev-ref HEAD)"
 
     DEPLOY_IN_PROGRESS=1
     do_backup
@@ -376,12 +385,20 @@ cmd_rollback() {
     [ -f "$dir/commit.txt" ] && commit=$(cat "$dir/commit.txt")
 
     step "Retour arrière vers $(basename "$dir")"
-    [ -n "$commit" ] && echo "  - Code remis au commit : $(git log -1 --oneline "$commit")"
+    if [ -n "$commit" ] && [ "$(git rev-parse HEAD)" != "$commit" ]; then
+        echo "  - Code remis au commit : $(git log -1 --oneline "$commit")"
+    else
+        echo "  - Code : inchangé (déjà au commit de la sauvegarde)"
+    fi
     echo "  - Configuration de notification remise à son état sauvegardé"
     (( restore_db )) && echo -e "  - ${RED}Base de données ENTIÈREMENT restaurée : tout ce qui a été saisi depuis la sauvegarde sera perdu${NC}"
     confirm "Confirmer le retour arrière ?"
 
-    if [ -n "$commit" ]; then
+    if [ -n "$commit" ] && [ "$(git rev-parse HEAD)" != "$commit" ]; then
+        if [ -n "$(git -c core.fileMode=false status --porcelain --untracked-files=no)" ]; then
+            git -c core.fileMode=false status --short --untracked-files=no
+            die "Fichiers modifiés localement : le retour du code (git reset --hard) les effacerait. Les sauvegarder/committer d'abord."
+        fi
         step "Code : git reset --hard $commit"
         git reset --hard "$commit"
     fi
