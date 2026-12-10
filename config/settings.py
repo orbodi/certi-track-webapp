@@ -25,13 +25,18 @@ SECRET_KEY = "django-insecure-rc%mwjw2tn+i+u_s3bsr%3a3ojavdw750k*4pikxzoq@82p5a+
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = ['localhost', '127.0.0.1', '*']
+ALLOWED_HOSTS = ['localhost', '127.0.0.1', '172.16.44.249', '172.16.41.225']
 
 # CSRF Configuration
 CSRF_TRUSTED_ORIGINS = [
-    'http://localhost:8000',
-    'http://127.0.0.1:8000',
+    'http://localhost:8002',
+    'http://127.0.0.1:8002',
+    'http://172.16.41.225:8002',
+    'http://172.16.44.249:8002',
+
 ]
+
+SECURE_CROSS_ORIGIN_OPENER_POLICY = None
 
 
 # Application definition

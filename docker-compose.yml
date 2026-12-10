@@ -44,7 +44,7 @@ services:
       - POSTGRES_PORT=5444
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
-      - ALLOWED_HOSTS=localhost,127.0.0.1,172.16.41.24
+      - ALLOWED_HOSTS=localhost,127.0.0.1,172.16.41.24,172.16.44.249
     depends_on:
       - db
       - redis
