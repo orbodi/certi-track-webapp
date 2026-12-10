@@ -1,6 +1,14 @@
 """
 Commande pour initialiser les tâches planifiées Celery dans la base de données
-Usage: python manage.py init_celery_schedules
+Usage: python manage.py init_celery_schedules [--reset]
+
+Par défaut, seules les tâches MANQUANTES sont créées : les tâches existantes
+(activation, horaire, description) ne sont jamais modifiées, pour préserver
+la configuration faite via l'interface. Cette commande est lancée à chaque
+démarrage du conteneur web (docker-entrypoint.sh).
+
+--reset : remet les tâches existantes à leur horaire et activation par défaut
+          (ancien comportement).
 """
 from django.core.management.base import BaseCommand
 from django_celery_beat.models import PeriodicTask, CrontabSchedule
@@ -10,7 +18,15 @@ import json
 class Command(BaseCommand):
     help = 'Initialise les tâches planifiées Celery Beat dans la base de données'
     
+    def add_arguments(self, parser):
+        parser.add_argument(
+            '--reset',
+            action='store_true',
+            help='Remet les tâches existantes à leur horaire et activation par défaut',
+        )
+    
     def handle(self, *args, **options):
+        reset = options.get('reset', False)
         self.stdout.write(self.style.SUCCESS('🔧 Initialisation des tâches planifiées Celery...'))
         
         # Créer les planifications crontab
@@ -74,14 +90,17 @@ class Command(BaseCommand):
             
             if created:
                 self.stdout.write(self.style.SUCCESS(f'  ✓ Tâche créée: {task_data["name"]}'))
-            else:
-                # Mettre à jour si existe déjà
+            elif reset:
+                # --reset : remettre la tâche à sa configuration par défaut
                 task.task = task_data['task']
                 task.crontab = task_data['schedule']
                 task.enabled = task_data['enabled']
                 task.description = task_data.get('description', '')
                 task.save()
-                self.stdout.write(self.style.WARNING(f'  ⟳ Tâche mise à jour: {task_data["name"]}'))
+                self.stdout.write(self.style.WARNING(f'  ⟳ Tâche réinitialisée: {task_data["name"]}'))
+            else:
+                # Ne pas toucher à une tâche existante (config faite via l'interface)
+                self.stdout.write(f'  = Tâche existante conservée: {task_data["name"]}')
         
         self.stdout.write(self.style.SUCCESS('\n✅ Initialisation terminée!'))
         self.stdout.write(self.style.SUCCESS('💡 Vous pouvez maintenant modifier les horaires via l\'interface web'))

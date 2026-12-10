@@ -1,6 +1,14 @@
 """
 Commande pour initialiser les règles de notification par défaut
-Usage: python manage.py init_notification_rules
+Usage: python manage.py init_notification_rules [--email EMAIL] [--force]
+
+Par défaut, la commande ne modifie pas une configuration existante :
+- les destinataires par défaut ne sont renseignés avec --email que s'ils sont vides ;
+- les règles par défaut (30j et 7j) ne sont créées que s'il n'existe AUCUNE règle.
+Cette commande est lancée à chaque démarrage du conteneur web (docker-entrypoint.sh).
+
+--force : ancien comportement (remplace les destinataires par défaut par --email
+          et crée les règles par défaut manquantes).
 """
 from django.core.management.base import BaseCommand
 from notifications.models import NotificationRule, EmailSettings
@@ -13,11 +21,17 @@ class Command(BaseCommand):
         parser.add_argument(
             '--email',
             type=str,
-            help='Email destinataire par défaut',
+            help='Email destinataire par défaut (utilisé seulement si aucun n\'est configuré)',
+        )
+        parser.add_argument(
+            '--force',
+            action='store_true',
+            help='Remplace les destinataires par défaut et crée les règles par défaut manquantes',
         )
     
     def handle(self, *args, **options):
         email = options.get('email')
+        force = options.get('force', False)
         
         self.stdout.write(self.style.SUCCESS('='*60))
         self.stdout.write(self.style.SUCCESS('Initialisation des Regles de Notification'))
@@ -26,10 +40,17 @@ class Command(BaseCommand):
         # Créer ou mettre à jour la configuration email
         email_settings = EmailSettings.get_settings()
         
-        if email:
+        if email and (force or not email_settings.default_recipients.strip()):
             email_settings.default_recipients = email
             email_settings.save()
             self.stdout.write(self.style.SUCCESS(f'\n[OK] Email par defaut configure: {email}'))
+        elif email:
+            self.stdout.write('\n[=] Destinataires par defaut existants conserves')
+        
+        if NotificationRule.objects.exists() and not force:
+            self.stdout.write('[=] Regles existantes conservees (aucune regle par defaut creee)')
+            self._print_summary(email_settings)
+            return
         
         # Règle 1: Alerte 30 jours avant expiration
         rule1, created1 = NotificationRule.objects.get_or_create(
@@ -65,6 +86,9 @@ class Command(BaseCommand):
         else:
             self.stdout.write(self.style.WARNING('Regle existante: Alerte 7 jours'))
         
+        self._print_summary(email_settings)
+    
+    def _print_summary(self, email_settings):
         self.stdout.write('\n' + '='*60)
         self.stdout.write(self.style.SUCCESS('Configuration terminee!'))
         self.stdout.write('='*60)
