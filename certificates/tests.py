@@ -10,6 +10,7 @@ import tempfile
 import threading
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 from unittest import mock
 
 from cryptography import x509
@@ -17,6 +18,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID, ObjectIdentifier
 from django.contrib.auth.models import User
+from django.core.management import call_command
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -25,6 +27,7 @@ from kombu.exceptions import OperationalError
 from certificates import adcs, tasks
 from certificates.models import AdcsRequest, AdcsSync, Certificate
 from certificates.utils import CertificateScanner, save_scan_result
+from notifications.models import NotificationLog
 
 KEY = ec.generate_private_key(ec.SECP256R1())
 CA = 'eid-CA-01-CA'
@@ -116,6 +119,46 @@ class AdcsSyncTests(TestCase):
         self.assertEqual((row.environment, row.notes, row.template_name, row.import_method),
                          ('prod', 'à garder', 'CertSSLIdemia', 'csv'))
         self.assertFalse(row.needs_enrichment)
+
+    def old_row(self, name, days, **extra):
+        return Certificate.objects.create(
+            common_name=name, issuer='ANID', import_method='csv', key_usage='Authentification du serveur',
+            valid_until=(timezone.now() + timedelta(days=days)).date(), **extra)
+
+    def test_reconnait_un_csv_dont_l_emetteur_est_l_organisation(self):
+        row = self.old_row('csv.test', 200, notes='note')
+        run = self.sync(FakeServer({1: make_x509('csv.test', 200)}))
+        self.assertEqual((run.created, run.updated), (0, 1))
+        row.refresh_from_db()
+        self.assertEqual((row.issuer, row.notes), (CA, 'note\nDélivré par (avant AD CS) : ANID'))
+
+    def test_fusionne_les_doublons_existants(self):
+        self.sync(FakeServer({1: make_x509('d.test', 10), 2: make_x509('d.test', 10),
+                              3: make_x509('d.test', 300), 4: make_x509('seul.test', 50)}))
+        # Doublons créés avant la correction : 3 lignes CSV pour 2 certificats
+        Certificate.objects.filter(archived=True).update(archived=False)
+        rows = [self.old_row('d.test', 10, environment='prod') for _ in range(3)]
+        autre = self.old_row('autre.test', 40)
+        twin = Certificate.objects.filter(import_method='adcs', common_name='d.test').order_by('pk').first()
+        NotificationLog.objects.create(certificate=twin, status='sent', recipients='x', subject='x')
+
+        call_command('merge_adcs_duplicates', stdout=StringIO())  # simulation
+        self.assertEqual(Certificate.objects.count(), 8)
+
+        call_command('merge_adcs_duplicates', apply=True, stdout=StringIO())
+        self.assertEqual(Certificate.objects.count(), 6)
+        for row in rows:
+            row.refresh_from_db()
+            self.assertEqual(row.environment, 'prod')
+        self.assertEqual([bool(r.serial_number) for r in rows], [True, True, False])
+        self.assertEqual([r.archived for r in rows], [True, True, False])  # renouvelé par le n° 3
+        self.assertEqual(NotificationLog.objects.get().certificate, rows[0])
+        self.assertEqual(AdcsRequest.objects.filter(certificate__isnull=False).count(), 4)
+        autre.refresh_from_db()
+        self.assertEqual(autre.issuer, 'ANID')
+
+        call_command('merge_adcs_duplicates', apply=True, stdout=StringIO())  # relance sans effet
+        self.assertEqual(Certificate.objects.count(), 6)
 
     def test_archive_un_certificat_renouvele(self):
         self.sync(FakeServer({1: make_x509('r.test', 10, ['r.test']),

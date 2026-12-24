@@ -152,17 +152,43 @@ def _template_key(pem):
     return b''
 
 
+def _usages(pem):
+    """Usages lus dans le certificat : le champ key_usage peut venir d'un CSV."""
+    data = CertificateScanner().parse_certificate(x509.load_pem_x509_certificate(pem.encode()))
+    return data.get('key_usage')
+
+
 def _find_existing(data, valid_until):
-    """Certificat déjà connu : même numéro de série, sinon ligne CSV/manuelle équivalente."""
+    """
+    Certificat déjà connu : même numéro de série, sinon ligne CSV/manuelle de même
+    nom et même date. L'émetteur n'est pas comparé : les CSV y mettent parfois
+    l'organisation (ANID, EID...) au lieu de la CA.
+    """
     found = Certificate.objects.filter(serial_number=data['serial_number']).first()
     if found:
         return found
     return Certificate.objects.filter(
         common_name__iexact=data['common_name'],
-        issuer__iexact=data['issuer'],
         valid_until=valid_until,
         serial_number__isnull=True,
     ).order_by('archived', 'pk').first()
+
+
+def _set_details(obj, data):
+    """Copie les champs techniques en conservant ce qui a été saisi (environnement, notes, tags...)."""
+    old_issuer = (obj.issuer or '').strip()
+    if old_issuer and old_issuer.lower() != data['issuer'].lower():
+        # Ne pas perdre l'information du CSV
+        line = f'Délivré par (avant AD CS) : {old_issuer}'
+        obj.notes = f'{obj.notes}\n{line}' if obj.notes else line
+    for field in DETAIL_FIELDS:
+        if field == 'key_usage' and obj.key_usage:
+            continue
+        setattr(obj, field, data[field])
+    obj.valid_from = to_date(data['valid_from'])
+    obj.valid_until = to_date(data['valid_until'])
+    obj.needs_enrichment = False
+    obj.scan_error = None
 
 
 def _store(cert, request_id):
@@ -187,15 +213,7 @@ def _store(cert, request_id):
             limit = timezone.now().date() - timedelta(days=settings.ADCS_ARCHIVE_EXPIRED_DAYS)
             if valid_until < limit:
                 _archive(obj, "Déjà expiré depuis longtemps lors de l'import AD CS")
-        # L'environnement, les notes, le modèle et les tags saisis sont conservés
-        for field in DETAIL_FIELDS:
-            if field == 'key_usage' and obj.key_usage:
-                continue
-            setattr(obj, field, data[field])
-        obj.valid_from = to_date(data['valid_from'])
-        obj.valid_until = valid_until
-        obj.needs_enrichment = False
-        obj.scan_error = None
+        _set_details(obj, data)
         obj.save()
         AdcsRequest.objects.create(request_id=request_id, certificate=obj)
     return obj, outcome
@@ -225,12 +243,49 @@ def _archive_replaced(new_ids):
         ).exclude(pk=new.pk).distinct()
         for old in older:
             if (old.pem_data and _template_key(old.pem_data) == _template_key(new.pem_data)
-                    and old.key_usage_set == new.key_usage_set
+                    and _usages(old.pem_data) == _usages(new.pem_data)
                     and set(old.san_list) <= set(new.san_list)):
                 _archive(old, f"Remplacé par certificat plus récent (exp: {new.valid_until:%d/%m/%Y})")
                 old.save()
                 count += 1
     return count
+
+
+def find_duplicates():
+    """
+    Couples (ancienne ligne CSV/manuelle, ligne AD CS) désignant le même certificat :
+    même nom et même date d'expiration, l'ancienne ligne n'ayant pas de numéro de série.
+    """
+    available = {}
+    for twin in Certificate.objects.filter(import_method='adcs').order_by('archived', 'pk'):
+        available.setdefault((twin.common_name.strip().lower(), twin.valid_until), []).append(twin)
+    pairs, alone = [], []
+    old_rows = Certificate.objects.exclude(import_method='adcs').filter(serial_number__isnull=True)
+    for old in old_rows.order_by('archived', 'pk'):
+        twins = available.get((old.common_name.strip().lower(), old.valid_until))
+        if twins:
+            pairs.append((old, twins.pop(0)))
+        else:
+            alone.append(old)
+    return pairs, alone
+
+
+def merge_duplicates(pairs):
+    """Fusionne chaque couple dans l'ancienne ligne. Renvoie le nombre de certificats archivés."""
+    with transaction.atomic():
+        for old, twin in pairs:
+            data = {field: getattr(twin, field) for field in
+                    (*DETAIL_FIELDS, 'valid_from', 'valid_until')}
+            # Rattacher les données liées (demande AD CS, journal des alertes), puis supprimer
+            for relation in Certificate._meta.related_objects:
+                relation.related_model.objects.filter(
+                    **{relation.field.name: twin}).update(**{relation.field.name: old})
+            Certificate.objects.filter(pk=twin.pk).delete()  # libère le numéro de série
+            _set_details(old, data)
+            old.save()
+        # Les lignes complétées peuvent maintenant être comparées à leur renouvellement
+        linked = Certificate.objects.filter(adcs_requests__isnull=False).values_list('pk', flat=True)
+        return _archive_replaced(list(linked))
 
 
 def _start():

@@ -291,10 +291,6 @@ class Certificate(models.Model):
         else:
             return 'success'
     
-    @property
-    def key_usage_set(self):
-        return {u.strip() for u in (self.key_usage or '').split(',') if u.strip()}
-    
     def update_status(self):
         """Met à jour le statut basé sur la date d'expiration"""
         if not self.valid_until:
