@@ -29,5 +29,7 @@ urlpatterns = [
     
     # Méthode 4: Synchronisation AD CS
     path('adcs/', views.AdcsSyncView.as_view(), name='adcs_sync'),
+    path('adcs/connexion/', views.AdcsConnectView.as_view(), name='adcs_connect'),
+    path('adcs/apercu/', views.AdcsPreviewView.as_view(), name='adcs_preview'),
 ]
 

@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+
+{% block title %}Aperçu AD CS - CertiTrack{% endblock %}
+
+{% block content %}
+<div class="container-fluid">
+    <h1 class="display-6"><i class="bi bi-eye"></i> Aperçu des certificats AD CS</h1>
+
+    {% if preview.status == 'running' %}
+    <div class="alert alert-info">
+        <span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
+        Lecture en cours{% if preview.progress %} (demande n° {{ preview.progress }}){% endif %}…
+        Cette page s'actualise toute seule.
+    </div>
+    {% elif preview.status == 'failed' %}
+    <div class="alert alert-danger">{{ preview.message }}</div>
+    <a href="{% url 'certificates:adcs_connect' %}" class="btn btn-primary">Recommencer</a>
+    {% else %}
+    <p>
+        <strong>{{ rows|length }}</strong> certificat{{ rows|length|pluralize }} à examiner.
+        {{ already }} déjà dans CertiTrack, non réimporté{{ already|pluralize }}.
+    </p>
+    {% if rows %}
+    <form method="post">
+        {% csrf_token %}
+        <div class="table-responsive">
+            <table class="table table-hover align-middle">
+                <thead class="table-light">
+                    <tr>
+                        <th><input type="checkbox" class="form-check-input" id="select-all" aria-label="Tout sélectionner"></th>
+                        <th>Délivré à</th><th>Délivré par</th><th>Expiration</th><th>Jours restants</th><th>Résultat de l'import</th><th>ReqID</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for row in rows %}
+                    <tr>
+                        <td><input type="checkbox" class="form-check-input" name="request_id" value="{{ row.request_id|stringformat:'d' }}" aria-label="Importer {{ row.common_name }}" {% if row.checked %}checked{% endif %}></td>
+                        <td><strong>{{ row.common_name }}</strong></td>
+                        <td><small>{{ row.issuer }}</small></td>
+                        <td>{{ row.valid_until|date:"d/m/Y" }}</td>
+                        <td><span class="badge bg-{% if row.days < 0 %}danger{% elif row.days <= 30 %}warning text-dark{% else %}success{% endif %}">{{ row.days }}</span></td>
+                        <td><span class="badge bg-{{ row.color }}">{{ row.action }}</span></td>
+                        <td>{{ row.request_id|stringformat:'d' }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <p class="text-muted small">
+            Les certificats non cochés seront écartés : la synchronisation automatique ne les importera pas.
+            Vous les retrouverez dans le prochain aperçu.
+        </p>
+        <button type="submit" class="btn btn-success"><i class="bi bi-download"></i> Importer la sélection</button>
+        <a href="{% url 'certificates:adcs_sync' %}" class="btn btn-secondary">Annuler</a>
+    </form>
+    {% else %}
+    <div class="alert alert-success">CertiTrack est à jour : aucun nouveau certificat sur AD CS.</div>
+    <a href="{% url 'certificates:list' %}" class="btn btn-primary">Voir les certificats</a>
+    {% endif %}
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+{% if preview.status == 'running' %}
+setTimeout(() => location.reload(), 3000);
+{% endif %}
+const all = document.getElementById('select-all');
+if (all) {
+    const boxes = [...document.querySelectorAll('input[name="request_id"]')];
+    const refresh = () => { all.checked = boxes.every(b => b.checked); };
+    all.addEventListener('change', () => boxes.forEach(b => { b.checked = all.checked; }));
+    boxes.forEach(b => b.addEventListener('change', refresh));
+    refresh();
+}
+</script>
+{% endblock %}

@@ -380,3 +380,30 @@ class AdcsSync(models.Model):
     @property
     def color(self):
         return {'running': 'info', 'success': 'success'}.get(self.status, 'danger')
+
+
+class AdcsPreview(models.Model):
+    """
+    Aperçu avant import : certificats lus sur AD CS avec le compte saisi par
+    l'utilisateur. Temporaire, et sans aucun identifiant de connexion.
+    """
+    STATUS_CHOICES = [
+        ('running', 'Lecture en cours'),
+        ('ready', 'Prêt'),
+        ('failed', 'Échec'),
+    ]
+    
+    created_by = models.ForeignKey(User, on_delete=models.CASCADE, verbose_name="Créé par")
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="Créé le")
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='running', verbose_name="Statut")
+    progress = models.PositiveIntegerField(default=0, verbose_name="Dernier numéro lu")
+    message = models.TextField(blank=True, verbose_name="Détail")
+    items = models.JSONField(default=list, verbose_name="Certificats lus")
+    
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name = "Aperçu AD CS"
+        verbose_name_plural = "Aperçus AD CS"
+    
+    def __str__(self):
+        return f"{self.created_by} - {self.get_status_display()}"

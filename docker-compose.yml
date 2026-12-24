@@ -47,6 +47,9 @@ services:
       # AD CS : valeurs lues dans le fichier .env (voir .env.example)
       - ADCS_URL=${ADCS_URL:-https://ca-01.eid.local/certsrv}
       - ADCS_USERNAME=${ADCS_USERNAME:-}
+      - ADCS_CA_CERT=${ADCS_CA_CERT:-}
+      - ADCS_TLS_FINGERPRINT=${ADCS_TLS_FINGERPRINT:-}
+      - ADCS_INSECURE=${ADCS_INSECURE:-false}
       - ALLOWED_HOSTS=localhost,127.0.0.1,172.16.41.24,172.16.44.249
     depends_on:
       - db

@@ -6,11 +6,13 @@ from django.urls import reverse_lazy
 from django.db.models import Q
 from django.utils import timezone
 from django.conf import settings
+from django.utils.decorators import method_decorator
+from django.views.decorators.debug import sensitive_post_parameters
 from kombu.exceptions import OperationalError
 
 from . import adcs
-from .models import AdcsSync, Certificate
-from .forms import ManualCertificateForm, CSVImportForm, DomainScanForm, BulkScanForm
+from .models import AdcsPreview, AdcsSync, Certificate
+from .forms import ManualCertificateForm, CSVImportForm, DomainScanForm, BulkScanForm, AdcsLoginForm
 from .tasks import sync_adcs
 from .utils import CertificateScanner, save_scan_result
 
@@ -424,6 +426,63 @@ class AdcsSyncView(LoginRequiredMixin, TemplateView):
             messages.success(request, 'Synchronisation lancée. Actualisez la page pour suivre son avancement.')
         except OperationalError:
             messages.error(request, 'Impossible de lancer la synchronisation : Redis est injoignable')
+        return redirect('certificates:adcs_sync')
+
+
+@method_decorator(sensitive_post_parameters('password'), name='dispatch')
+class AdcsConnectView(LoginRequiredMixin, FormView):
+    """Étape 1 : saisie du compte, puis lecture d'AD CS en arrière-plan"""
+    template_name = 'certificates/adcs_connect.html'
+    form_class = AdcsLoginForm
+    
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['adcs_url'] = settings.ADCS_URL
+        context['insecure_page'] = not self.request.is_secure()
+        return context
+    
+    def form_valid(self, form):
+        adcs.start_preview(self.request.user, form.cleaned_data['username'], form.cleaned_data['password'])
+        return redirect('certificates:adcs_preview')
+
+
+class AdcsPreviewView(LoginRequiredMixin, TemplateView):
+    """Étapes 2 et 3 : attente de la lecture, aperçu, puis import de la sélection"""
+    template_name = 'certificates/adcs_preview.html'
+    
+    def get_preview(self):
+        preview = AdcsPreview.objects.filter(created_by=self.request.user).first()
+        # Lecture interrompue, par exemple par un redémarrage du serveur
+        if preview and preview.status == 'running' and (
+                timezone.now() - preview.created_at > adcs.PREVIEW_STALE_AFTER):
+            preview.status, preview.message = 'failed', 'Lecture interrompue : recommencez'
+            preview.save()
+        return preview
+    
+    def get(self, request, *args, **kwargs):
+        preview = self.get_preview()
+        if preview is None:
+            return redirect('certificates:adcs_connect')
+        context = {'preview': preview}
+        if preview.status == 'ready':
+            context['rows'] = adcs.preview_rows(preview)
+            context['already'] = Certificate.objects.filter(adcs_requests__isnull=False).distinct().count()
+        return self.render_to_response(self.get_context_data(**context))
+    
+    def post(self, request):
+        preview = self.get_preview()
+        if preview is None or preview.status != 'ready':
+            messages.error(request, "Aucun aperçu à importer : recommencez la connexion")
+            return redirect('certificates:adcs_connect')
+        selected = {int(v) for v in request.POST.getlist('request_id') if v.isdecimal()}
+        run = adcs.import_preview(preview, selected)
+        if run is None:
+            messages.warning(request, 'Une synchronisation est en cours : réessayez dans quelques minutes')
+            return redirect('certificates:adcs_preview')
+        if run.status == 'failed':
+            messages.error(request, run.message)
+            return redirect('certificates:adcs_preview')
+        messages.success(request, f'Import terminé : {run.summary}')
         return redirect('certificates:adcs_sync')
 
 

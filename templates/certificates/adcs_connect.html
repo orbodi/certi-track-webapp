@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+
+{% block title %}Connexion à AD CS - CertiTrack{% endblock %}
+
+{% block content %}
+<div class="container" style="max-width: 640px;">
+    <h1 class="display-6"><i class="bi bi-key"></i> Connexion à AD CS</h1>
+    <p class="lead">Rien n'est importé à cette étape : vous verrez d'abord un aperçu.</p>
+
+    {% if insecure_page %}
+    <div class="alert alert-warning">
+        <strong>Cette page n'est pas en HTTPS.</strong> Votre mot de passe peut être lu sur le réseau
+        entre votre navigateur et CertiTrack. Évitez d'utiliser un compte administrateur.
+    </div>
+    {% endif %}
+
+    <div class="card shadow-sm">
+        <div class="card-body">
+            <p>Serveur : <strong>{{ adcs_url }}</strong></p>
+            <form method="post">
+                {% csrf_token %}
+                {{ form.non_field_errors }}
+                {% for field in form %}
+                <div class="mb-3">
+                    <label for="{{ field.id_for_label }}" class="form-label">{{ field.label }}</label>
+                    {{ field }}
+                    {% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+                </div>
+                {% endfor %}
+                <p class="text-muted small">
+                    Le mot de passe sert uniquement à cette lecture et n'est pas enregistré.
+                    Plusieurs erreurs de suite peuvent verrouiller votre compte.
+                </p>
+                <button type="submit" class="btn btn-primary">
+                    <i class="bi bi-search"></i> Récupérer les certificats
+                </button>
+                <a href="{% url 'certificates:adcs_sync' %}" class="btn btn-secondary">Annuler</a>
+            </form>
+        </div>
+    </div>
+</div>
+{% endblock %}

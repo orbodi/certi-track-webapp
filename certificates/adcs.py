@@ -7,20 +7,21 @@ synchronisation ne lit ensuite que les nouveaux numéros. Lecture seule côté C
 """
 import logging
 import re
+import threading
 from datetime import timedelta
 from pathlib import Path
 
 import requests
 from cryptography import x509
-from cryptography.x509.oid import ObjectIdentifier
+from cryptography.x509.oid import NameOID, ObjectIdentifier
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Max
 from django.utils import timezone
 from requests.adapters import HTTPAdapter
 from requests_ntlm import HttpNtlmAuth
 
-from .models import AdcsRequest, AdcsSync, Certificate
+from .models import AdcsPreview, AdcsRequest, AdcsSync, Certificate
 from .utils import CertificateScanner, to_date
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 TIMEOUT = 20
 # Au-delà, une synchronisation restée "en cours" est considérée comme interrompue
 STALE_AFTER = timedelta(hours=2)
+PREVIEW_STALE_AFTER = timedelta(minutes=30)
 
 # Extensions Microsoft : modèle de certificat (v2 : OID, v1 : nom)
 TEMPLATE_V2 = ObjectIdentifier('1.3.6.1.4.1.311.21.7')
@@ -64,14 +66,17 @@ def is_configured():
 
 
 class AdcsClient:
-    def __init__(self):
-        if not is_configured():
-            raise AdcsError('AD CS non configuré : renseigner ADCS_URL et ADCS_USERNAME')
-        if not settings.ADCS_PASSWORD:
-            raise AdcsError('Mot de passe AD CS absent : renseigner ADCS_PASSWORD')
+    def __init__(self, username=None, password=None):
+        """Sans argument : compte de service du fichier .env."""
+        if username is None:
+            if not is_configured():
+                raise AdcsError('AD CS non configuré : renseigner ADCS_URL et ADCS_USERNAME')
+            if not settings.ADCS_PASSWORD:
+                raise AdcsError('Mot de passe AD CS absent : renseigner ADCS_PASSWORD')
+            username, password = settings.ADCS_USERNAME, settings.ADCS_PASSWORD
         self.url = settings.ADCS_URL.rstrip('/')
         self.session = requests.Session()
-        self.session.auth = HttpNtlmAuth(settings.ADCS_USERNAME, settings.ADCS_PASSWORD)
+        self.session.auth = HttpNtlmAuth(username, password)
         # Passé à chaque requête : sinon la variable REQUESTS_CA_BUNDLE serait prioritaire
         self.verify = True
         fingerprint = settings.ADCS_TLS_FINGERPRINT.replace(':', '').strip().lower()
@@ -158,6 +163,27 @@ def _usages(pem):
     return data.get('key_usage')
 
 
+def _norm(name):
+    """Les exports CSV affichent parfois "*.domaine" sous la forme ".domaine"."""
+    name = name.strip().lower()
+    return f'*{name}' if name.startswith('.') else name
+
+
+def _same_name(row_name, cert_name, cert_pem):
+    """
+    Compare le nom d'une ligne CSV/manuelle à celui d'un certificat. Un certificat à
+    plusieurs Common Name y apparaît comme "a.test b.test", dans un ordre quelconque.
+    """
+    if _norm(row_name) == _norm(cert_name):
+        return True
+    names = row_name.split()
+    if len(names) < 2:
+        return False
+    subject = x509.load_pem_x509_certificate(cert_pem.encode()).subject
+    cns = [a.value for a in subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+    return sorted(map(_norm, names)) == sorted(map(_norm, cns))
+
+
 def _find_existing(data, valid_until):
     """
     Certificat déjà connu : même numéro de série, sinon ligne CSV/manuelle de même
@@ -167,11 +193,11 @@ def _find_existing(data, valid_until):
     found = Certificate.objects.filter(serial_number=data['serial_number']).first()
     if found:
         return found
-    return Certificate.objects.filter(
-        common_name__iexact=data['common_name'],
-        valid_until=valid_until,
-        serial_number__isnull=True,
-    ).order_by('archived', 'pk').first()
+    rows = Certificate.objects.filter(valid_until=valid_until, serial_number__isnull=True)
+    for row in rows.order_by('archived', 'pk'):
+        if _same_name(row.common_name, data['common_name'], data['pem_data']):
+            return row
+    return None
 
 
 def _set_details(obj, data):
@@ -191,15 +217,23 @@ def _set_details(obj, data):
     obj.scan_error = None
 
 
-def _store(cert, request_id):
-    """Enregistre le certificat. Renvoie (Certificate ou None, 'created'|'updated'|'ignored')."""
+def _parse(cert, request_id):
     data = CertificateScanner().parse_certificate(cert, _display_name(cert, request_id))
     if not data.get('success'):
         raise AdcsError(f"Certificat illisible (ReqID {request_id}) : {data.get('error')}")
     data['common_name'] = data['common_name'][:255]
     data['issuer'] = data['issuer'][:255]
     data['key_usage'] = data['key_usage'][:255] if data['key_usage'] else None
+    return data
 
+
+def _expired_long_ago(valid_until):
+    return valid_until < timezone.now().date() - timedelta(days=settings.ADCS_ARCHIVE_EXPIRED_DAYS)
+
+
+def _store(cert, request_id):
+    """Enregistre le certificat. Renvoie (Certificate ou None, 'created'|'updated'|'ignored')."""
+    data = _parse(cert, request_id)
     if TECHNICAL_CN.search(data['common_name']):
         AdcsRequest.objects.create(request_id=request_id)
         return None, 'ignored'
@@ -210,12 +244,13 @@ def _store(cert, request_id):
         outcome = 'updated' if obj else 'created'
         if obj is None:
             obj = Certificate(common_name=data['common_name'], import_method='adcs')
-            limit = timezone.now().date() - timedelta(days=settings.ADCS_ARCHIVE_EXPIRED_DAYS)
-            if valid_until < limit:
+            if _expired_long_ago(valid_until):
                 _archive(obj, "Déjà expiré depuis longtemps lors de l'import AD CS")
         _set_details(obj, data)
         obj.save()
-        AdcsRequest.objects.create(request_id=request_id, certificate=obj)
+        # La demande existe déjà si le certificat avait été supprimé ou écarté
+        AdcsRequest.objects.update_or_create(
+            request_id=request_id, defaults={'certificate': obj})
     return obj, outcome
 
 
@@ -237,12 +272,13 @@ def _archive_replaced(new_ids):
     today = timezone.now().date()
     for new in Certificate.objects.filter(pk__in=new_ids, archived=False, valid_until__gte=today):
         older = Certificate.objects.filter(
-            common_name__iexact=new.common_name, issuer__iexact=new.issuer,
+            issuer__iexact=new.issuer,
             valid_until__lt=new.valid_until, archived=False,
             adcs_requests__isnull=False,
         ).exclude(pk=new.pk).distinct()
         for old in older:
-            if (old.pem_data and _template_key(old.pem_data) == _template_key(new.pem_data)
+            if (old.pem_data and _norm(old.common_name) == _norm(new.common_name)
+                    and _template_key(old.pem_data) == _template_key(new.pem_data)
                     and _usages(old.pem_data) == _usages(new.pem_data)
                     and set(old.san_list) <= set(new.san_list)):
                 _archive(old, f"Remplacé par certificat plus récent (exp: {new.valid_until:%d/%m/%Y})")
@@ -258,13 +294,15 @@ def find_duplicates():
     """
     available = {}
     for twin in Certificate.objects.filter(import_method='adcs').order_by('archived', 'pk'):
-        available.setdefault((twin.common_name.strip().lower(), twin.valid_until), []).append(twin)
+        available.setdefault(twin.valid_until, []).append(twin)
     pairs, alone = [], []
     old_rows = Certificate.objects.exclude(import_method='adcs').filter(serial_number__isnull=True)
     for old in old_rows.order_by('archived', 'pk'):
-        twins = available.get((old.common_name.strip().lower(), old.valid_until))
-        if twins:
-            pairs.append((old, twins.pop(0)))
+        twins = available.get(old.valid_until, [])
+        twin = next((t for t in twins if _same_name(old.common_name, t.common_name, t.pem_data)), None)
+        if twin:
+            twins.remove(twin)
+            pairs.append((old, twin))
         else:
             alone.append(old)
     return pairs, alone
@@ -299,6 +337,155 @@ def _start():
     return AdcsSync.objects.create()
 
 
+def _scan(client, known, on_step=None):
+    """
+    Lit sur AD CS les certificats dont le numéro n'est pas dans `known`.
+    Produit des couples (ReqID, certificat x509).
+    """
+    last = AdcsRequest.objects.aggregate(m=Max('request_id'))['m'] or 0
+    # Relire les trous récents : une demande en attente a pu être approuvée
+    start = max(1, last - settings.ADCS_MAX_GAP)
+    # Numéros plus anciens, vus mais absents de `known` (supprimés ou écartés)
+    seen = AdcsRequest.objects.filter(request_id__lt=start).values_list('request_id', flat=True)
+    for request_id in sorted(set(seen) - known):
+        cert = client.fetch(request_id)
+        if cert:
+            yield request_id, cert
+
+    request_id, empty = start, 0
+    while request_id <= last or empty < settings.ADCS_MAX_GAP:
+        if request_id in known:
+            empty = 0
+        else:
+            cert = client.fetch(request_id)
+            if cert is None:
+                empty += 1
+            else:
+                empty = 0
+                yield request_id, cert
+        if on_step:
+            on_step(request_id)
+        request_id += 1
+
+
+def fetch_preview(preview_id, username, password):
+    """
+    Lit AD CS avec le compte saisi et remplit l'aperçu, sans rien importer.
+    Le mot de passe reste en mémoire le temps de la lecture : il n'est jamais enregistré.
+    """
+    preview = AdcsPreview.objects.get(pk=preview_id)
+    items = []
+
+    def on_step(request_id):
+        if request_id % 10 == 0:
+            AdcsPreview.objects.filter(pk=preview_id).update(progress=request_id)
+
+    try:
+        client = AdcsClient(username, password)
+        client.check()
+        known = set(AdcsRequest.objects.filter(certificate__isnull=False)
+                    .values_list('request_id', flat=True))
+        for request_id, cert in _scan(client, known, on_step):
+            data = _parse(cert, request_id)
+            if not TECHNICAL_CN.search(data['common_name']):
+                items.append({'request_id': request_id, 'pem': data['pem_data']})
+        preview.status = 'ready'
+    except Exception as e:
+        preview.status = 'failed'
+        if isinstance(e, AdcsError):
+            preview.message = str(e)
+        else:
+            preview.message = 'Erreur inattendue pendant la lecture (voir les logs du serveur)'
+            logger.exception("Aperçu AD CS en échec")
+    preview.items = items if preview.status == 'ready' else []
+    # update() : sans effet si l'aperçu a été abandonné entre-temps
+    AdcsPreview.objects.filter(pk=preview_id).update(
+        status=preview.status, message=preview.message, items=preview.items)
+
+
+def start_preview(user, username, password):
+    """Démarre la lecture en arrière-plan et renvoie l'aperçu (un seul par utilisateur)."""
+    AdcsPreview.objects.filter(created_by=user).delete()
+    AdcsPreview.objects.filter(created_at__lt=timezone.now() - timedelta(days=1)).delete()
+    preview = AdcsPreview.objects.create(created_by=user)
+
+    def run():
+        try:
+            fetch_preview(preview.pk, username, password)
+        finally:
+            connection.close()
+
+    # Un thread et non Celery : le mot de passe ne transite pas par Redis
+    threading.Thread(target=run, daemon=True).start()
+    return preview
+
+
+def preview_rows(preview):
+    """Lignes affichées dans l'aperçu, avec ce que l'import ferait."""
+    seen = set(AdcsRequest.objects.values_list('request_id', flat=True))
+    rows = []
+    for item in preview.items:
+        data = _parse(x509.load_pem_x509_certificate(item['pem'].encode()), item['request_id'])
+        valid_until = to_date(data['valid_until'])
+        existing = _find_existing(data, valid_until)
+        if existing:
+            action, color = 'Complète une ligne existante', 'info'
+        elif item['request_id'] in seen:
+            action, color = 'Supprimé ou écarté auparavant', 'secondary'
+        elif _expired_long_ago(valid_until):
+            action, color = 'Nouveau, archivé (expiré)', 'secondary'
+        else:
+            action, color = 'Nouveau', 'success'
+        rows.append({
+            'request_id': item['request_id'], 'common_name': data['common_name'],
+            'issuer': data['issuer'], 'valid_until': valid_until,
+            'days': (valid_until - timezone.now().date()).days,
+            'action': action, 'color': color,
+            'checked': bool(existing) or item['request_id'] not in seen,
+        })
+    return sorted(rows, key=lambda row: (row['valid_until'], row['request_id']))
+
+
+def import_preview(preview, selected):
+    """
+    Importe les certificats choisis. Les autres sont notés comme écartés : la
+    synchronisation automatique ne les importera pas, l'aperçu les reproposera.
+    Renvoie l'AdcsSync, ou None si une synchronisation est en cours.
+    """
+    run = _start()
+    if run is None:
+        return None
+    touched = []
+    try:
+        with transaction.atomic():
+            linked = set(AdcsRequest.objects.filter(certificate__isnull=False)
+                         .values_list('request_id', flat=True))
+            for item in preview.items:
+                request_id = item['request_id']
+                if request_id in linked:  # importé entre-temps par la synchronisation
+                    continue
+                if request_id not in selected:
+                    AdcsRequest.objects.get_or_create(request_id=request_id)
+                    run.ignored += 1
+                    continue
+                obj, outcome = _store(x509.load_pem_x509_certificate(item['pem'].encode()), request_id)
+                setattr(run, outcome, getattr(run, outcome) + 1)
+                if obj:
+                    touched.append(obj.pk)
+            run.archived = _archive_replaced(touched)
+            preview.delete()
+        run.status = 'success'
+        run.message = f'Import avec aperçu par {preview.created_by}'
+    except Exception as e:
+        run.created = run.updated = run.ignored = run.archived = 0
+        run.status = 'failed'
+        run.message = f"Import avec aperçu annulé, rien n'a été importé : {e}"
+        logger.exception('Import AD CS avec aperçu en échec')
+    run.finished_at = timezone.now()
+    run.save()
+    return run
+
+
 def sync():
     """Lance une synchronisation. Renvoie l'AdcsSync, ou None si une autre est en cours."""
     run = _start()
@@ -311,25 +498,12 @@ def sync():
         client.check()
 
         known = set(AdcsRequest.objects.values_list('request_id', flat=True))
-        last = AdcsRequest.objects.aggregate(m=Max('request_id'))['m'] or 0
-        # Relire les trous récents : une demande en attente a pu être approuvée
-        request_id = max(1, last - settings.ADCS_MAX_GAP)
-        empty = 0
-        while request_id <= last or empty < settings.ADCS_MAX_GAP:
-            if request_id in known:
-                empty = 0
-            else:
-                cert = client.fetch(request_id)
-                if cert is None:
-                    empty += 1
-                else:
-                    empty = 0
-                    obj, outcome = _store(cert, request_id)
-                    setattr(run, outcome, getattr(run, outcome) + 1)
-                    if obj:
-                        touched.append(obj.pk)
-                    run.save()
-            request_id += 1
+        for request_id, cert in _scan(client, known):
+            obj, outcome = _store(cert, request_id)
+            setattr(run, outcome, getattr(run, outcome) + 1)
+            if obj:
+                touched.append(obj.pk)
+            run.save()
 
         if not known and not (run.created or run.updated or run.ignored):
             raise AdcsError('Connexion réussie, mais aucun certificat lisible (voir ADCS_MAX_GAP)')

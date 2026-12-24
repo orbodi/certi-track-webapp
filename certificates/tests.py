@@ -25,7 +25,7 @@ from django.utils import timezone
 from kombu.exceptions import OperationalError
 
 from certificates import adcs, tasks
-from certificates.models import AdcsRequest, AdcsSync, Certificate
+from certificates.models import AdcsPreview, AdcsRequest, AdcsSync, Certificate
 from certificates.utils import CertificateScanner, save_scan_result
 from notifications.models import NotificationLog
 
@@ -159,6 +159,94 @@ class AdcsSyncTests(TestCase):
 
         call_command('merge_adcs_duplicates', apply=True, stdout=StringIO())  # relance sans effet
         self.assertEqual(Certificate.objects.count(), 6)
+
+    def test_reconnait_les_noms_modifies_par_le_csv(self):
+        now = timezone.now()
+        multi = (x509.CertificateBuilder()
+                 .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, n) for n in ('a.test', 'b.test')]))
+                 .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, CA)]))
+                 .public_key(KEY.public_key()).serial_number(77)
+                 .not_valid_before(now).not_valid_after(now + timedelta(days=90)).sign(KEY, hashes.SHA256()))
+        self.old_row('.apps.test', 200)
+        self.old_row('b.test a.test', 90)
+        autre = self.old_row('a.test c.test', 90)
+        run = self.sync(FakeServer({1: make_x509('*.apps.test', 200), 2: multi}))
+        self.assertEqual((run.created, run.updated), (0, 2))
+        autre.refresh_from_db()
+        self.assertIsNone(autre.serial_number)
+
+    @staticmethod
+    def preview(user, server):
+        AdcsPreview.objects.all().delete()
+        preview = AdcsPreview.objects.create(created_by=user)
+        with mock.patch('requests.Session.get', side_effect=server):
+            adcs.fetch_preview(preview.pk, 'u@test', 'secret-x')
+        preview.refresh_from_db()
+        return preview
+
+    @override_settings(STATICFILES_STORAGE='django.contrib.staticfiles.storage.StaticFilesStorage')
+    def test_parcours_complet_avec_apercu(self):
+        user = User.objects.create_user('u')
+        self.client.force_login(user)
+        url = reverse('certificates:adcs_preview')
+        self.sync(FakeServer({1: make_x509('deja.test', 200)}))
+        self.old_row('csv.test', 100)
+        server = FakeServer({1: make_x509('deja.test', 200), 2: make_x509('neuf.test', 50),
+                             3: make_x509('csv.test', 100), 4: make_x509('refuse.test', 60),
+                             5: make_x509(f'{CA}-Xchg', 5)})
+        preview = self.preview(user, server)
+        self.assertEqual(Certificate.objects.count(), 2)  # rien d'importé à ce stade
+        self.assertNotIn(1, server.asked)
+        page = self.client.get(url)
+        self.assertEqual([(r['common_name'], r['action'], r['checked']) for r in page.context['rows']], [
+            ('neuf.test', 'Nouveau', True), ('refuse.test', 'Nouveau', True),
+            ('csv.test', 'Complète une ligne existante', True)])
+
+        page = self.client.post(url, {'request_id': ['2', '3', '999']}, follow=True)
+        self.assertContains(page, '1 nouveau(x), 1 complété(s)')
+        self.assertEqual(Certificate.objects.count(), 3)
+        self.assertFalse(AdcsPreview.objects.exists())
+
+        # Écarté : ignoré par la synchronisation, reproposé non coché dans l'aperçu
+        self.assertEqual(self.sync(server).created, 0)
+        rows = adcs.preview_rows(self.preview(user, server))
+        self.assertEqual([(r['common_name'], r['checked']) for r in rows], [('refuse.test', False)])
+        self.client.post(url, {'request_id': '4'})
+        self.assertTrue(Certificate.objects.filter(common_name='refuse.test').exists())
+        self.assertEqual(self.preview(user, server).items, [])
+        self.assertContains(self.client.get(url), 'CertiTrack est à jour')
+
+    def test_apercu_deja_importe_entre_temps_sans_doublon(self):
+        user = User.objects.create_user('u')
+        server = FakeServer({1: make_x509('a.test', 200)})
+        preview = self.preview(user, server)
+        self.sync(server)
+        run = adcs.import_preview(preview, {1})
+        self.assertEqual((run.created, Certificate.objects.count()), (0, 1))
+
+    def test_apercu_refuse_et_prive(self):
+        user = User.objects.create_user('u')
+        server = FakeServer(status=401)
+        preview = self.preview(user, server)
+        self.assertEqual((preview.status, len(server.asked)), ('failed', 1))
+        self.assertIn('401', preview.message)
+        self.assertNotIn('secret-x', str(AdcsPreview.objects.values()))
+        self.client.force_login(User.objects.create_user('autre'))
+        self.assertRedirects(self.client.get(reverse('certificates:adcs_preview')),
+                             reverse('certificates:adcs_connect'), fetch_redirect_response=False)
+
+    @override_settings(STATICFILES_STORAGE='django.contrib.staticfiles.storage.StaticFilesStorage')
+    def test_formulaire_de_connexion(self):
+        url = reverse('certificates:adcs_connect')
+        self.assertEqual(self.client.get(url).status_code, 302)
+        self.client.force_login(User.objects.create_user('u'))
+        with mock.patch('certificates.adcs.start_preview') as start:
+            page = self.client.post(url, {'username': 'compte.eid.local', 'password': 'secret-x'})
+            self.assertContains(page, 'Format attendu')
+            self.assertNotContains(page, 'secret-x')
+            start.assert_not_called()
+            self.client.post(url, {'username': 'compte@eid.local', 'password': ' secret-x '})
+            self.assertEqual(start.call_args.args[1:], ('compte@eid.local', ' secret-x '))
 
     def test_archive_un_certificat_renouvele(self):
         self.sync(FakeServer({1: make_x509('r.test', 10, ['r.test']),

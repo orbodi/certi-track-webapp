@@ -317,3 +317,25 @@ class BulkScanForm(forms.Form):
         
         return hostnames
 
+
+class AdcsLoginForm(forms.Form):
+    """Compte du domaine utilisé une seule fois pour lire AD CS (jamais enregistré)"""
+    
+    username = forms.CharField(
+        label="Compte du domaine",
+        max_length=255,
+        widget=forms.TextInput(attrs={
+            'class': 'form-control', 'placeholder': 'prenom.nom@eid.local', 'autocomplete': 'username',
+        })
+    )
+    password = forms.CharField(
+        label="Mot de passe",
+        strip=False,
+        widget=forms.PasswordInput(attrs={'class': 'form-control', 'autocomplete': 'off'})
+    )
+    
+    def clean_username(self):
+        username = self.cleaned_data['username']
+        if '@' not in username and '\\' not in username:
+            raise ValidationError('Format attendu : compte@eid.local ou DOMAINE\\compte')
+        return username
