@@ -17,6 +17,7 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
+from requests.adapters import HTTPAdapter
 from requests_ntlm import HttpNtlmAuth
 
 from .models import AdcsRequest, AdcsSync, Certificate
@@ -47,6 +48,17 @@ class AdcsError(Exception):
     """Erreur de synchronisation, avec un message lisible par l'utilisateur."""
 
 
+class FingerprintAdapter(HTTPAdapter):
+    """N'accepte que le certificat TLS ayant exactement cette empreinte SHA-256."""
+
+    def __init__(self, fingerprint):
+        self.fingerprint = fingerprint
+        super().__init__()
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, assert_fingerprint=self.fingerprint, **kwargs)
+
+
 def is_configured():
     return bool(settings.ADCS_URL and settings.ADCS_USERNAME)
 
@@ -60,19 +72,29 @@ class AdcsClient:
         self.url = settings.ADCS_URL.rstrip('/')
         self.session = requests.Session()
         self.session.auth = HttpNtlmAuth(settings.ADCS_USERNAME, settings.ADCS_PASSWORD)
-        if settings.ADCS_INSECURE:
+        # Passé à chaque requête : sinon la variable REQUESTS_CA_BUNDLE serait prioritaire
+        self.verify = True
+        fingerprint = settings.ADCS_TLS_FINGERPRINT.replace(':', '').strip().lower()
+        if fingerprint:
+            if not re.fullmatch('[0-9a-f]{64}', fingerprint):
+                raise AdcsError('ADCS_TLS_FINGERPRINT invalide : empreinte SHA-256 attendue')
+            # L'empreinte remplace la vérification par CA et par nom de serveur
+            self.session.mount(self.url, FingerprintAdapter(fingerprint))
+            self.verify = False
+        elif settings.ADCS_INSECURE:
             logger.warning('AD CS : vérification TLS désactivée (ADCS_INSECURE)')
-            self.session.verify = False
+            self.verify = False
         elif settings.ADCS_CA_CERT:
             if not Path(settings.ADCS_CA_CERT).is_file():
                 raise AdcsError(f'Certificat racine introuvable : {settings.ADCS_CA_CERT}')
-            self.session.verify = settings.ADCS_CA_CERT
+            self.verify = settings.ADCS_CA_CERT
 
     def _get(self, path, **params):
         try:
-            response = self.session.get(f'{self.url}/{path}', params=params, timeout=TIMEOUT)
+            response = self.session.get(
+                f'{self.url}/{path}', params=params, timeout=TIMEOUT, verify=self.verify)
         except requests.exceptions.SSLError as e:
-            raise AdcsError(f'Certificat TLS du serveur AD CS refusé (voir ADCS_CA_CERT) : {e}') from e
+            raise AdcsError(f'Certificat TLS du serveur AD CS refusé (voir ADCS_CA_CERT ou ADCS_TLS_FINGERPRINT) : {e}') from e
         except requests.RequestException as e:
             raise AdcsError(f'Serveur AD CS injoignable : {e}') from e
         # Arrêt au premier refus : insister pourrait verrouiller le compte AD

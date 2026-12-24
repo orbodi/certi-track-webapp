@@ -76,6 +76,7 @@ services:
       - ADCS_USERNAME=${ADCS_USERNAME:-}
       - ADCS_PASSWORD=${ADCS_PASSWORD:-}
       - ADCS_CA_CERT=${ADCS_CA_CERT:-}
+      - ADCS_TLS_FINGERPRINT=${ADCS_TLS_FINGERPRINT:-}
       - ADCS_INSECURE=${ADCS_INSECURE:-false}
     depends_on:
       - db

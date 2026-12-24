@@ -228,6 +228,8 @@ ADCS_URL = os.getenv('ADCS_URL', 'https://ca-01.eid.local/certsrv')
 ADCS_USERNAME = os.getenv('ADCS_USERNAME', '')
 ADCS_PASSWORD = os.getenv('ADCS_PASSWORD', '')
 ADCS_CA_CERT = os.getenv('ADCS_CA_CERT', '')
+# Empreinte SHA-256 du certificat TLS du serveur : prioritaire sur ADCS_CA_CERT
+ADCS_TLS_FINGERPRINT = os.getenv('ADCS_TLS_FINGERPRINT', '')
 ADCS_INSECURE = os.getenv('ADCS_INSECURE', 'False').strip().lower() in ('1', 'true', 'yes', 'on')
 # Arrêt après N numéros de demande consécutifs sans certificat
 ADCS_MAX_GAP = 100

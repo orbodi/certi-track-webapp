@@ -4,7 +4,12 @@ Le serveur AD CS est simulé : aucun accès réseau.
 
 Lancer : docker compose exec web python manage.py test certificates -v 2
 """
+import os
+import ssl
+import tempfile
+import threading
 from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 from cryptography import x509
@@ -58,7 +63,7 @@ class FakeServer:
     def __init__(self, certs=(), status=200):
         self.certs, self.status, self.asked, self.fail_at = dict(certs), status, [], None
 
-    def __call__(self, url, params=None, timeout=None):
+    def __call__(self, url, params=None, timeout=None, verify=None):
         request_id = (params or {}).get('ReqID')
         self.asked.append(request_id)
         if request_id is not None and request_id == self.fail_at:
@@ -70,7 +75,7 @@ class FakeServer:
 
 
 @override_settings(ADCS_URL=URL, ADCS_USERNAME='x@test', ADCS_PASSWORD='x', ADCS_CA_CERT='',
-                   ADCS_INSECURE=False, ADCS_MAX_GAP=5)
+                   ADCS_INSECURE=False, ADCS_TLS_FINGERPRINT='', ADCS_MAX_GAP=5)
 class AdcsSyncTests(TestCase):
 
     def sync(self, server):
@@ -188,6 +193,63 @@ class AdcsSyncTests(TestCase):
             launch.assert_called_once()
         with mock.patch('certificates.views.sync_adcs.apply_async', side_effect=OperationalError):
             self.assertContains(self.client.post(url, follow=True), 'Redis est injoignable')
+
+
+class TlsFingerprintTests(TestCase):
+    """Vrai serveur TLS local, dont le certificat ne porte pas le bon nom."""
+
+    def setUp(self):
+        cert = make_x509(CA, 100)
+        self.fingerprint = cert.fingerprint(hashes.SHA256()).hex(':').upper()
+        with tempfile.NamedTemporaryFile(suffix='.pem', delete=False) as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM) + KEY.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption()))
+        self.addCleanup(os.unlink, f.name)
+        requests_seen = self.requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests_seen.append(self.path)
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        class Server(ThreadingHTTPServer):
+            def handle_error(self, *args):  # connexions refusées par le client
+                pass
+
+        server = Server(('127.0.0.1', 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(f.name)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.url = f'https://127.0.0.1:{server.server_port}/certsrv'
+
+    def check(self, fingerprint):
+        with override_settings(ADCS_URL=self.url, ADCS_USERNAME='x@test', ADCS_PASSWORD='x',
+                               ADCS_CA_CERT='', ADCS_INSECURE=False,
+                               ADCS_TLS_FINGERPRINT=fingerprint):
+            adcs.AdcsClient().check()
+
+    def test_bonne_empreinte_acceptee(self):
+        self.check(self.fingerprint)
+        self.assertEqual(len(self.requests_seen), 1)
+
+    def test_autre_certificat_refuse_avant_tout_envoi(self):
+        for fingerprint in ('AA:' * 31 + 'AA', ''):
+            with self.assertRaisesMessage(adcs.AdcsError, 'refusé'):
+                self.check(fingerprint)
+        self.assertEqual(self.requests_seen, [])
+
+    def test_empreinte_mal_saisie(self):
+        with self.assertRaisesMessage(adcs.AdcsError, 'invalide'):
+            self.check('0E:8E')
 
 
 class ScanTests(TestCase):
