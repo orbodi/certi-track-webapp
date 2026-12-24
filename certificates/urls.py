@@ -26,5 +26,8 @@ urlpatterns = [
     # Méthode 3: Scan domaine
     path('import/scan/', views.DomainScanView.as_view(), name='import_scan'),
     path('import/scan/bulk/', views.BulkScanView.as_view(), name='import_scan_bulk'),
+    
+    # Méthode 4: Synchronisation AD CS
+    path('adcs/', views.AdcsSyncView.as_view(), name='adcs_sync'),
 ]
 

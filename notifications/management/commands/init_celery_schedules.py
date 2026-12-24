@@ -35,6 +35,7 @@ class Command(BaseCommand):
             'monthly_alert_7d': self._get_or_create_schedule(hour=9, minute=0, day_of_month='24'),  # 7 jours avant fin de mois
             'daily_summary': self._get_or_create_schedule(hour=9, minute=0),
             'auto_scan': self._get_or_create_schedule(hour=2, minute=0, day_of_week='0'),  # Dimanche
+            'sync_adcs': self._get_or_create_schedule(hour=1, minute=0),  # Tous les jours à 01:00 UTC
             'update_days': self._get_or_create_schedule(hour=0, minute=30),  # Tous les jours à 00:30 UTC
         }
         
@@ -74,6 +75,13 @@ class Command(BaseCommand):
                 'schedule': schedules['update_days'],
                 'enabled': True,
                 'description': 'Met à jour quotidiennement le champ days_remaining de tous les certificats'
+            },
+            {
+                'name': 'Synchronisation AD CS',
+                'task': 'certificates.tasks.sync_adcs',
+                'schedule': schedules['sync_adcs'],
+                'enabled': True,
+                'description': 'Récupère chaque nuit les nouveaux certificats émis par AD CS'
             },
         ]
         

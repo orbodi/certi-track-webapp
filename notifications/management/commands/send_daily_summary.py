@@ -2,7 +2,7 @@
 Commande pour envoyer le résumé quotidien
 Usage: python manage.py send_daily_summary [--dry-run]
 """
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.core.mail import EmailMessage
 from django.template.loader import render_to_string
 from django.utils import timezone
@@ -43,18 +43,20 @@ class Command(BaseCommand):
         # Statistiques
         stats = {
             'total': Certificate.objects.count(),
-            'active': Certificate.objects.filter(status='active').count(),
-            'expiring_soon': Certificate.objects.filter(status='expiring_soon').count(),
-            'expired': Certificate.objects.filter(status='expired').count(),
+            'active': Certificate.objects.filter(archived=False, status='active').count(),
+            'expiring_soon': Certificate.objects.filter(archived=False, status='expiring_soon').count(),
+            'expired': Certificate.objects.filter(archived=False, status='expired').count(),
         }
         
         # Certificats expirant bientôt (30 jours)
         expiring_certs = Certificate.objects.filter(
+            archived=False,
             status='expiring_soon'
         ).order_by('valid_until')[:10]  # Top 10
         
         # Certificats expirés
         expired_certs = Certificate.objects.filter(
+            archived=False,
             status='expired'
         ).order_by('-valid_until')[:5]  # Top 5
         
@@ -150,4 +152,5 @@ CertiTrack"""
             self.stdout.write(self.style.ERROR(
                 f'❌ Erreur lors de l\'envoi: {str(e)}'
             ))
+            raise CommandError(f'Envoi du résumé quotidien en échec : {e}') from e
 

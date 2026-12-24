@@ -4,15 +4,26 @@ Tests de l'initialisation (lancée à chaque démarrage du conteneur web).
 Elle ne doit jamais écraser la configuration faite via l'interface :
 tâches planifiées, règles de notification, destinataires par défaut.
 
+Tests des envois : le serveur SMTP est simulé (aucun mail réel n'est envoyé).
+
 Lancer : docker compose exec web python manage.py test notifications -v 2
 """
+from datetime import timedelta
 from io import StringIO
+from smtplib import SMTPException
+from unittest import mock
 
+from django.core import mail
+from django.core.mail import get_connection as django_get_connection
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import TestCase
+from django.utils import timezone
 from django_celery_beat.models import CrontabSchedule, PeriodicTask
 
-from notifications.models import EmailSettings, NotificationRule
+from certificates.models import Certificate
+from notifications import tasks
+from notifications.models import EmailSettings, NotificationLog, NotificationRule
 
 
 def run(command, *args, **kwargs):
@@ -115,3 +126,143 @@ class InitNotificationRulesTests(TestCase):
 
         self.assertEqual(EmailSettings.get_settings().default_recipients, 'admin@example.com')
         self.assertEqual(NotificationRule.objects.count(), 3)
+
+
+# ---------------------------------------------------------------------------
+# Envois de notifications (SMTP simulé)
+# ---------------------------------------------------------------------------
+
+SMTP_TARGET = 'notifications.email_backend.get_connection'
+
+
+def smtp_ok():
+    """Connexion SMTP simulée : les mails arrivent dans django.core.mail.outbox."""
+    return mock.patch(SMTP_TARGET, return_value=django_get_connection(
+        'django.core.mail.backends.locmem.EmailBackend'))
+
+
+class _FailingConnection:
+    def send_messages(self, messages):
+        raise SMTPException('Serveur SMTP indisponible (simulé)')
+
+
+def smtp_ko():
+    """Connexion SMTP simulée en panne."""
+    return mock.patch(SMTP_TARGET, return_value=_FailingConnection())
+
+
+def make_cert(name, days, **extra):
+    return Certificate.objects.create(
+        common_name=name, issuer='CA de test', import_method='manual',
+        valid_until=timezone.now().date() + timedelta(days=days), **extra)
+
+
+class NotificationTestCase(TestCase):
+    def setUp(self):
+        settings = EmailSettings.get_settings()
+        settings.default_recipients = 'defaut@atos.test'
+        settings.save()
+        self.rule = NotificationRule.objects.create(
+            name='Alerte mensuelle (45 jours)', days_before_expiration=45,
+            email_recipients='a@atos.test\nb@atos.test', is_active=True,
+            email_subject='Certificats arrivant à échéance')
+
+
+class SendRuleAlertTests(NotificationTestCase):
+
+    def test_envoie_un_mail_groupe_et_journalise(self):
+        make_cert('proche.test', 10)
+        make_cert('moyen.test', 40)
+        make_cert('loin.test', 100)
+        make_cert('remplace.test', 5, archived=True)
+
+        with smtp_ok():
+            tasks.send_rule_alert(self.rule.id)
+
+        self.assertEqual(len(mail.outbox), 1)
+        msg = mail.outbox[0]
+        self.assertEqual(msg.to, ['a@atos.test', 'b@atos.test'])
+        self.assertIn('proche.test', msg.body)
+        self.assertIn('moyen.test', msg.body)
+        self.assertNotIn('loin.test', msg.body)
+        self.assertNotIn('remplace.test', msg.body)   # archivé : jamais notifié
+        self.assertEqual(NotificationLog.objects.filter(status='sent').count(), 2)
+
+    def test_echec_smtp_visible_et_journalise(self):
+        make_cert('proche.test', 10)
+        with smtp_ko(), self.assertRaises(SMTPException):
+            tasks.send_rule_alert(self.rule.id)
+        log = NotificationLog.objects.get()
+        self.assertEqual(log.status, 'failed')
+        self.assertIn('SMTP', log.error_message)
+
+    def test_regle_inactive_n_envoie_rien(self):
+        make_cert('proche.test', 10)
+        self.rule.is_active = False
+        self.rule.save()
+        with smtp_ok():
+            tasks.send_rule_alert(self.rule.id)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_regle_inconnue_fait_echouer_la_tache(self):
+        with self.assertRaises(NotificationRule.DoesNotExist):
+            tasks.send_rule_alert(999999)
+
+
+class CheckExpirationsTests(NotificationTestCase):
+
+    def test_envoie_une_seule_fois_par_jour(self):
+        make_cert('proche.test', 10)
+        with smtp_ok():
+            call_command('check_expirations', stdout=StringIO())
+            call_command('check_expirations', stdout=StringIO())   # 2e passage le même jour
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_ignore_les_certificats_archives(self):
+        make_cert('remplace.test', 10, archived=True)
+        with smtp_ok():
+            call_command('check_expirations', stdout=StringIO())
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_echec_smtp_fait_echouer_la_commande(self):
+        make_cert('proche.test', 10)
+        with smtp_ko(), self.assertRaises(CommandError):
+            call_command('check_expirations', stdout=StringIO())
+        self.assertEqual(NotificationLog.objects.filter(status='failed').count(), 1)
+
+    def test_echec_smtp_fait_echouer_la_tache_celery(self):
+        make_cert('proche.test', 10)
+        with smtp_ko(), self.assertRaises(CommandError):
+            tasks.check_certificate_expirations()
+
+    def test_dry_run_n_envoie_rien(self):
+        make_cert('proche.test', 10)
+        with smtp_ko():   # même avec un SMTP en panne, le dry-run ne doit pas échouer
+            call_command('check_expirations', dry_run=True, stdout=StringIO())
+        self.assertEqual(NotificationLog.objects.count(), 0)
+
+
+class SendCertificateAlertTests(NotificationTestCase):
+
+    def test_envoie_et_journalise_sans_erreur(self):
+        cert = make_cert('proche.test', 10)
+        with smtp_ok():
+            tasks.send_certificate_alert(cert.id, self.rule.id)
+        self.assertEqual(len(mail.outbox), 1)
+        log = NotificationLog.objects.get()
+        self.assertEqual(log.status, 'sent')
+        self.assertIn('proche.test', log.message)
+
+
+class MonthlyAlertTests(NotificationTestCase):
+
+    def test_echec_smtp_fait_echouer_la_tache(self):
+        make_cert('proche.test', 10)
+        with smtp_ko(), self.assertRaises(SMTPException):
+            tasks.monthly_alert_30_days()
+
+    def test_ignore_les_certificats_archives(self):
+        make_cert('remplace.test', 5, archived=True)
+        with smtp_ok():
+            tasks.monthly_alert_7_days()
+        self.assertEqual(len(mail.outbox), 0)

@@ -20,6 +20,10 @@ django-celery-beat>=2.5.0  # Planification Celery dynamique via DB
 cryptography>=41.0.0
 pyOpenSSL>=23.3.0
 
+# Synchronisation AD CS (/certsrv, authentification NTLM)
+requests>=2.31.0
+requests-ntlm>=1.2.0
+
 # Forms & UI
 django-widget-tweaks>=1.5.0
 django-crispy-forms>=2.1

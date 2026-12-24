@@ -14,6 +14,7 @@ class Certificate(models.Model):
         ('manual', 'Saisie Manuelle'),
         ('csv', 'Import CSV'),
         ('scan', 'Scan Domaine'),
+        ('adcs', 'Synchronisation AD CS'),
     ]
     
     STATUS_CHOICES = [
@@ -290,6 +291,10 @@ class Certificate(models.Model):
         else:
             return 'success'
     
+    @property
+    def key_usage_set(self):
+        return {u.strip() for u in (self.key_usage or '').split(',') if u.strip()}
+    
     def update_status(self):
         """Met à jour le statut basé sur la date d'expiration"""
         if not self.valid_until:
@@ -320,3 +325,62 @@ class Certificate(models.Model):
             self.days_remaining = None
         
         super().save(*args, **kwargs)
+
+
+class AdcsRequest(models.Model):
+    """
+    Numéro de demande AD CS déjà lu. Conservé même si le certificat est supprimé
+    dans CertiTrack, pour ne pas le réimporter.
+    """
+    request_id = models.PositiveIntegerField(unique=True, verbose_name="ReqID")
+    certificate = models.ForeignKey(
+        Certificate,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='adcs_requests',
+        verbose_name="Certificat"
+    )
+    
+    class Meta:
+        ordering = ['request_id']
+        verbose_name = "Demande AD CS"
+        verbose_name_plural = "Demandes AD CS"
+    
+    def __str__(self):
+        return f"ReqID {self.request_id}"
+
+
+class AdcsSync(models.Model):
+    """Historique des synchronisations AD CS"""
+    STATUS_CHOICES = [
+        ('running', 'En cours'),
+        ('success', 'Réussie'),
+        ('failed', 'Échec'),
+    ]
+    
+    started_at = models.DateTimeField(auto_now_add=True, verbose_name="Début")
+    finished_at = models.DateTimeField(null=True, blank=True, verbose_name="Fin")
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='running', verbose_name="Statut")
+    created = models.PositiveIntegerField(default=0, verbose_name="Nouveaux")
+    updated = models.PositiveIntegerField(default=0, verbose_name="Complétés")
+    ignored = models.PositiveIntegerField(default=0, verbose_name="Ignorés")
+    archived = models.PositiveIntegerField(default=0, verbose_name="Archivés")
+    message = models.TextField(blank=True, verbose_name="Détail")
+    
+    class Meta:
+        ordering = ['-started_at']
+        verbose_name = "Synchronisation AD CS"
+        verbose_name_plural = "Synchronisations AD CS"
+    
+    def __str__(self):
+        return f"{self.started_at:%d/%m/%Y %H:%M} - {self.get_status_display()}"
+    
+    @property
+    def summary(self):
+        return (f"{self.created} nouveau(x), {self.updated} complété(s), "
+                f"{self.archived} archivé(s), {self.ignored} ignoré(s)")
+    
+    @property
+    def color(self):
+        return {'running': 'info', 'success': 'success'}.get(self.status, 'danger')

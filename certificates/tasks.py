@@ -53,9 +53,10 @@ def auto_scan_certificates():
                 error_count += 1
                 
         except Exception as e:
-            cert.scan_error = str(e)
-            cert.last_scanned = timezone.now()
-            cert.save()
+            # update() et non save() : l'objet peut contenir la valeur refusée
+            # (ex. numéro de série déjà porté par un certificat AD CS)
+            Certificate.objects.filter(pk=cert.pk).update(
+                scan_error=str(e), last_scanned=timezone.now())
             error_count += 1
     
     return f'Scan terminé: {success_count} succès, {error_count} erreurs'
@@ -101,6 +102,22 @@ def scan_certificate_async(certificate_id, port=443):
         return f'Erreur: {str(e)}'
 
 
+@shared_task(name='certificates.tasks.sync_adcs')
+def sync_adcs():
+    """
+    Tâche Celery pour récupérer les certificats émis par AD CS.
+    Une erreur fait échouer la tâche : visible dans Celery et sur la page AD CS.
+    """
+    from . import adcs
+    
+    if not adcs.is_configured():
+        return 'AD CS non configuré : rien à synchroniser'
+    run = adcs.sync()
+    if run is None:
+        return 'Une synchronisation est déjà en cours'
+    return f'Synchronisation AD CS terminée : {run.summary}'
+
+
 @shared_task(name='certificates.tasks.update_days_remaining')
 def update_days_remaining():
     """
@@ -109,8 +126,6 @@ def update_days_remaining():
     """
     from django.core.management import call_command
     
-    try:
-        call_command('update_days_remaining')
-        return 'Mise à jour des jours restants terminée avec succès'
-    except Exception as e:
-        return f'Erreur lors de la mise à jour: {str(e)}'
+    # Une erreur fait échouer la tâche : visible dans Celery (et non plus masquée)
+    call_command('update_days_remaining')
+    return 'Mise à jour des jours restants terminée avec succès'

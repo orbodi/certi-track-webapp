@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/4.2/ref/settings/
 """
 
+import os
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -23,7 +24,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = "django-insecure-rc%mwjw2tn+i+u_s3bsr%3a3ojavdw750k*4pikxzoq@82p5a+"
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# DEBUG est lu depuis la variable d'environnement DEBUG.
+# - docker-compose.yml la met à False (production) ;
+# - sans variable (développement local avec runserver), DEBUG reste à True.
+DEBUG = os.getenv('DEBUG', 'True').strip().lower() in ('1', 'true', 'yes', 'on')
 
 ALLOWED_HOSTS = ['localhost', '127.0.0.1', '172.16.44.249', '172.16.41.225']
 
@@ -164,6 +168,28 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 # Whitenoise pour servir les fichiers statiques en production
 MIDDLEWARE.insert(1, 'whitenoise.middleware.WhiteNoiseMiddleware')
 STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+# Avec DEBUG=False, un fichier statique absent du manifeste ne provoque pas
+# d'erreur 500 sur toute la page : seul ce fichier est en 404.
+WHITENOISE_MANIFEST_STRICT = False
+
+# Journalisation : avec DEBUG=False, Django n'affiche plus les erreurs dans la
+# console par défaut. On les garde dans les logs Docker (docker compose logs).
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'simple': {'format': '[{asctime}] {levelname} {name}: {message}', 'style': '{'},
+    },
+    'handlers': {
+        'console': {'class': 'logging.StreamHandler', 'formatter': 'simple'},
+    },
+    'root': {'handlers': ['console'], 'level': 'WARNING'},
+    'loggers': {
+        'django': {'handlers': ['console'], 'level': 'WARNING', 'propagate': False},
+        'notifications': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+        'certificates': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+    },
+}
 
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / "media"
@@ -196,6 +222,17 @@ CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = "UTC"
 CELERY_ENABLE_UTC = True
+
+# Synchronisation AD CS (voir .env.example)
+ADCS_URL = os.getenv('ADCS_URL', 'https://ca-01.eid.local/certsrv')
+ADCS_USERNAME = os.getenv('ADCS_USERNAME', '')
+ADCS_PASSWORD = os.getenv('ADCS_PASSWORD', '')
+ADCS_CA_CERT = os.getenv('ADCS_CA_CERT', '')
+ADCS_INSECURE = os.getenv('ADCS_INSECURE', 'False').strip().lower() in ('1', 'true', 'yes', 'on')
+# Arrêt après N numéros de demande consécutifs sans certificat
+ADCS_MAX_GAP = 100
+# À l'import, archiver directement les certificats expirés depuis plus de N jours
+ADCS_ARCHIVE_EXPIRED_DAYS = 90
 
 # Authentication
 LOGIN_URL = '/login/'

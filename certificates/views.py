@@ -5,10 +5,14 @@ from django.contrib import messages
 from django.urls import reverse_lazy
 from django.db.models import Q
 from django.utils import timezone
+from django.conf import settings
+from kombu.exceptions import OperationalError
 
-from .models import Certificate
+from . import adcs
+from .models import AdcsSync, Certificate
 from .forms import ManualCertificateForm, CSVImportForm, DomainScanForm, BulkScanForm
-from .utils import CertificateScanner
+from .tasks import sync_adcs
+from .utils import CertificateScanner, save_scan_result
 
 
 class CertificateListView(LoginRequiredMixin, ListView):
@@ -98,11 +102,13 @@ class CertificateListView(LoginRequiredMixin, ListView):
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
+        # Comme la liste : sans les certificats archivés
+        visible = Certificate.objects.filter(archived=False)
         context['stats'] = {
-            'total': Certificate.objects.count(),
-            'active': Certificate.objects.filter(status='active').count(),
-            'expiring_soon': Certificate.objects.filter(status='expiring_soon').count(),
-            'expired': Certificate.objects.filter(status='expired').count(),
+            'total': visible.count(),
+            'active': visible.filter(status='active').count(),
+            'expiring_soon': visible.filter(status='expiring_soon').count(),
+            'expired': visible.filter(status='expired').count(),
         }
         return context
 
@@ -323,30 +329,14 @@ class DomainScanView(LoginRequiredMixin, FormView):
         
         if 'confirm' in self.request.POST:
             try:
-                defaults = {
-                    'issuer': result['issuer'],
-                    'valid_from': result['valid_from'],
-                    'valid_until': result['valid_until'],
-                    'key_usage': result.get('key_usage'),
-                    'san_list': result.get('san_list', []),
-                    'serial_number': result['serial_number'],
-                    'fingerprint_sha256': result['fingerprint_sha256'],
-                    'signature_algorithm': result['signature_algorithm'],
-                    'public_key_size': result.get('public_key_size'),
-                    'pem_data': result.get('pem_data'),
-                    'is_self_signed': result.get('is_self_signed', False),
-                    'is_ca_certificate': result.get('is_ca_certificate', False),
+                cert, created = save_scan_result(result, {
                     'import_method': 'scan',
                     'scan_port': form.cleaned_data['port'],
                     'last_scanned': timezone.now(),
                     'environment': form.cleaned_data.get('environment'),
                     'notes': form.cleaned_data.get('notes'),
                     'created_by': self.request.user if self.request.user.is_authenticated else None,
-                }
-                
-                cert, created = Certificate.objects.update_or_create(
-                    common_name=result['common_name'], defaults=defaults
-                )
+                })
                 
                 messages.success(self.request, f'Certificat {cert.common_name} {"créé" if created else "màj"}!')
                 return redirect('certificates:detail', pk=cert.pk)
@@ -385,29 +375,13 @@ class BulkScanView(LoginRequiredMixin, FormView):
                     continue
                 
                 try:
-                    defaults = {
-                        'issuer': result['issuer'],
-                        'valid_from': result['valid_from'],
-                        'valid_until': result['valid_until'],
-                        'key_usage': result.get('key_usage'),
-                        'san_list': result.get('san_list', []),
-                        'serial_number': result['serial_number'],
-                        'fingerprint_sha256': result['fingerprint_sha256'],
-                        'signature_algorithm': result['signature_algorithm'],
-                        'public_key_size': result.get('public_key_size'),
-                        'pem_data': result.get('pem_data'),
-                        'is_self_signed': result.get('is_self_signed', False),
-                        'is_ca_certificate': result.get('is_ca_certificate', False),
+                    cert, created = save_scan_result(result, {
                         'import_method': 'scan',
                         'scan_port': form.cleaned_data['port'],
                         'last_scanned': timezone.now(),
                         'environment': form.cleaned_data.get('environment'),
                         'created_by': self.request.user if self.request.user.is_authenticated else None,
-                    }
-                    
-                    cert, created = Certificate.objects.update_or_create(
-                        common_name=result['common_name'], defaults=defaults
-                    )
+                    })
                     
                     if created:
                         created_count += 1
@@ -426,6 +400,31 @@ class BulkScanView(LoginRequiredMixin, FormView):
 
 class ImportChoiceView(LoginRequiredMixin, TemplateView):
     template_name = 'certificates/import_choice.html'
+
+
+class AdcsSyncView(LoginRequiredMixin, TemplateView):
+    """État de la synchronisation AD CS et lancement manuel (exécution par Celery)"""
+    template_name = 'certificates/adcs_sync.html'
+    
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['configured'] = adcs.is_configured()
+        context['adcs_url'] = settings.ADCS_URL
+        context['runs'] = AdcsSync.objects.all()[:10]
+        context['running'] = AdcsSync.objects.filter(
+            status='running', started_at__gte=timezone.now() - adcs.STALE_AFTER).exists()
+        return context
+    
+    def post(self, request):
+        if not adcs.is_configured():
+            messages.error(request, "AD CS n'est pas configuré")
+            return redirect('certificates:adcs_sync')
+        try:
+            sync_adcs.apply_async(retry=False, ignore_result=True)
+            messages.success(request, 'Synchronisation lancée. Actualisez la page pour suivre son avancement.')
+        except OperationalError:
+            messages.error(request, 'Impossible de lancer la synchronisation : Redis est injoignable')
+        return redirect('certificates:adcs_sync')
 
 
 class CertificateUpdateView(LoginRequiredMixin, UpdateView):

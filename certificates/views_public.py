@@ -14,14 +14,15 @@ class HomeView(TemplateView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         
-        # Statistiques globales (publiques, sans détails)
-        total = Certificate.objects.count()
+        # Statistiques globales (publiques, sans détails ni certificats archivés)
+        visible = Certificate.objects.filter(archived=False)
+        total = visible.count()
         
         context['stats'] = {
             'total': total,
-            'active': Certificate.objects.filter(status='active').count(),
-            'expiring_soon': Certificate.objects.filter(status='expiring_soon').count(),
-            'expired': Certificate.objects.filter(status='expired').count(),
+            'active': visible.filter(status='active').count(),
+            'expiring_soon': visible.filter(status='expiring_soon').count(),
+            'expired': visible.filter(status='expired').count(),
         }
         
         # Informations système

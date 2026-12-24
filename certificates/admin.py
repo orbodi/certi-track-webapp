@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Certificate
+from .models import AdcsSync, Certificate
 
 
 @admin.register(Certificate)
@@ -18,6 +18,7 @@ class CertificateAdmin(admin.ModelAdmin):
         'status',
         'environment',
         'import_method',
+        'archived',
         'is_self_signed',
         'created_at',
     ]
@@ -108,3 +109,15 @@ class CertificateAdmin(admin.ModelAdmin):
         count = queryset.update(needs_enrichment=True)
         self.message_user(request, f'{count} certificats marqués pour enrichissement')
     mark_for_enrichment.short_description = "Marquer pour enrichissement"
+
+
+@admin.register(AdcsSync)
+class AdcsSyncAdmin(admin.ModelAdmin):
+    list_display = ['started_at', 'finished_at', 'status', 'created', 'updated', 'archived', 'ignored']
+    list_filter = ['status']
+    
+    def has_add_permission(self, request):
+        return False
+    
+    def has_change_permission(self, request, obj=None):
+        return False

@@ -2,7 +2,7 @@
 Commande pour vérifier les certificats expirant et envoyer des alertes groupées
 Usage: python manage.py check_expirations [--dry-run] [--force]
 """
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.core.mail import EmailMessage
 from django.template.loader import render_to_string
 from django.utils import timezone
@@ -65,6 +65,7 @@ class Command(BaseCommand):
             # Utiliser le champ days_remaining en base de données pour des requêtes performantes
             # Inclure tous les certificats qui expirent dans X jours OU MOINS
             certificates = Certificate.objects.filter(
+                archived=False,  # Les certificats remplacés ne sont pas notifiés
                 status__in=['active', 'expiring_soon'],
                 days_remaining__lte=rule.days_before_expiration,
                 days_remaining__gte=0  # Exclure les certificats déjà expirés
@@ -242,3 +243,8 @@ CertiTrack"""
                 self.stdout.write(self.style.ERROR(
                     f'❌ {total_errors} erreur(s)'
                 ))
+
+        # Un envoi en échec doit faire échouer la commande (et la tâche Celery),
+        # sinon l'erreur passe inaperçue. Les autres règles ont quand même été traitées.
+        if total_errors and not dry_run:
+            raise CommandError(f'{total_errors} envoi(s) groupé(s) en échec (voir le journal des notifications)')

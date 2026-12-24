@@ -211,6 +211,55 @@ class CertificateScanner:
         return results
 
 
+def to_date(value):
+    """datetime -> date (les champs valid_from / valid_until sont des dates)"""
+    return value.date() if isinstance(value, datetime) else value
+
+
+def save_scan_result(result: Dict, extra: Dict):
+    """
+    Enregistre le résultat d'un scan. Plusieurs certificats peuvent porter le même
+    nom : on retrouve d'abord le bon par son numéro de série.
+    
+    Returns:
+        (certificat, créé)
+    """
+    from .models import Certificate
+    
+    fields = {key: result.get(key) for key in (
+        'issuer', 'key_usage', 'serial_number', 'fingerprint_sha256',
+        'signature_algorithm', 'public_key_size', 'pem_data',
+    )}
+    fields.update({
+        'valid_from': to_date(result['valid_from']),
+        'valid_until': to_date(result['valid_until']),
+        'san_list': result.get('san_list', []),
+        'is_self_signed': result.get('is_self_signed', False),
+        'is_ca_certificate': result.get('is_ca_certificate', False),
+        **extra,
+    })
+    
+    cert = Certificate.objects.filter(serial_number=result['serial_number']).first()
+    if cert:
+        # Certificat déjà connu : garder son origine et les informations saisies
+        for key in ('import_method', 'created_by'):
+            fields.pop(key, None)
+        fields = {k: v for k, v in fields.items() if v not in (None, '')}
+    else:
+        # Ne pas écraser un certificat AD CS par un autre certificat de même nom
+        cert = Certificate.objects.filter(
+            common_name=result['common_name'], archived=False
+        ).exclude(import_method='adcs').order_by('-valid_until').first()
+    
+    created = cert is None
+    if created:
+        cert = Certificate(common_name=result['common_name'])
+    for key, value in fields.items():
+        setattr(cert, key, value)
+    cert.save()
+    return cert, created
+
+
 def parse_csv_date(date_str: str) -> Optional[datetime]:
     """
     Parse une date depuis le format CSV

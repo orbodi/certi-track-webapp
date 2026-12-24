@@ -1,6 +1,14 @@
 """
 Tâches Celery pour les notifications
+
+En cas d'erreur (SMTP, base de données...), les tâches journalisent l'erreur
+puis la relancent : Celery marque alors la tâche en échec (FAILURE) avec la
+trace complète dans les logs du worker, au lieu d'afficher "succeeded".
+Les certificats archivés (remplacés par une version plus récente) ne sont
+jamais notifiés.
 """
+import logging
+
 from celery import shared_task
 from django.core.management import call_command
 from django.core.mail import EmailMessage
@@ -12,6 +20,8 @@ from datetime import timedelta
 from certificates.models import Certificate
 from .models import NotificationRule, NotificationLog, EmailSettings
 
+logger = logging.getLogger(__name__)
+
 
 @shared_task(name='notifications.tasks.check_certificate_expirations')
 def check_certificate_expirations():
@@ -19,12 +29,9 @@ def check_certificate_expirations():
     Tâche Celery pour vérifier les certificats expirant
     Appelée quotidiennement par Celery Beat
     """
-    try:
-        # Appeler la commande Django
-        call_command('check_expirations')
-        return 'Vérification des expirations terminée avec succès'
-    except Exception as e:
-        return f'Erreur lors de la vérification: {str(e)}'
+    # Une erreur (dont un envoi en échec) fait échouer la tâche : visible dans Celery
+    call_command('check_expirations')
+    return 'Vérification des expirations terminée avec succès'
 
 
 @shared_task(name='notifications.tasks.send_daily_summary_task')
@@ -33,11 +40,8 @@ def send_daily_summary_task():
     Tâche Celery pour envoyer le résumé quotidien
     Appelée quotidiennement par Celery Beat
     """
-    try:
-        call_command('send_daily_summary')
-        return 'Résumé quotidien envoyé avec succès'
-    except Exception as e:
-        return f'Erreur lors de l\'envoi du résumé: {str(e)}'
+    call_command('send_daily_summary')
+    return 'Résumé quotidien envoyé avec succès'
 
 
 @shared_task(name='notifications.tasks.monthly_alert_30_days')
@@ -57,6 +61,7 @@ def monthly_alert_30_days():
         
         # Récupérer tous les certificats expirant dans 30 jours ou moins
         certificates = Certificate.objects.filter(
+            archived=False,
             status__in=['active', 'expiring_soon'],
             days_remaining__lte=30,
             days_remaining__gte=0
@@ -104,8 +109,9 @@ CertiTrack"""
         
         return f'Alerte mensuelle 30 jours envoyée pour {certificates.count()} certificat(s)'
         
-    except Exception as e:
-        return f'Erreur lors de l\'envoi de l\'alerte mensuelle 30 jours: {str(e)}'
+    except Exception:
+        logger.exception("Échec de l'alerte mensuelle 30 jours")
+        raise
 
 
 @shared_task(name='notifications.tasks.monthly_alert_7_days')
@@ -125,6 +131,7 @@ def monthly_alert_7_days():
         
         # Récupérer tous les certificats expirant dans 7 jours ou moins
         certificates = Certificate.objects.filter(
+            archived=False,
             status__in=['active', 'expiring_soon'],
             days_remaining__lte=7,
             days_remaining__gte=0
@@ -172,51 +179,68 @@ CertiTrack"""
         
         return f'Alerte mensuelle 7 jours envoyée pour {certificates.count()} certificat(s)'
         
-    except Exception as e:
-        return f'Erreur lors de l\'envoi de l\'alerte mensuelle 7 jours: {str(e)}'
+    except Exception:
+        logger.exception("Échec de l'alerte mensuelle 7 jours")
+        raise
 
 
 @shared_task(name='notifications.tasks.send_rule_alert')
 def send_rule_alert(rule_id):
     """
-    Tâche Celery pour envoyer une alerte selon une règle de notification
+    Envoie l'alerte groupée d'une règle de notification.
+
+    Planifiable par règle : tâche "notifications.tasks.send_rule_alert"
+    avec l'argument [id_de_la_règle]. Même contenu de mail que check_expirations.
     """
-    try:
-        rule = NotificationRule.objects.get(id=rule_id)
-        email_settings = EmailSettings.get_settings()
-        
-        # Récupérer les certificats selon la règle
-        certificates = Certificate.objects.filter(
-            status__in=['active', 'expiring_soon'],
-            days_remaining__lte=rule.days_before_expiration,
-            days_remaining__gte=0
-        )
-        
-        # Appliquer les filtres de la règle
-        if rule.filter_by_environment:
-            certificates = certificates.filter(environment=rule.filter_by_environment)
-        
-        if rule.filter_by_issuer:
-            certificates = certificates.filter(issuer__icontains=rule.filter_by_issuer)
-        
-        if not certificates.exists():
-            return f'Aucun certificat trouvé pour la règle {rule.name}'
-        
-        # Préparer les destinataires
-        recipients = rule.get_recipients_list()
-        if not recipients:
-            recipients = email_settings.default_recipients.split('\n')
-            recipients = [email.strip() for email in recipients if email.strip()]
-        
-        if not recipients:
-            return 'Aucun destinataire configuré'
-        
-        # Créer le contenu email
-        cert_list = ""
-        for cert in certificates:
-            cert_list += f"- {cert.common_name} (Expire le {cert.valid_until.strftime('%d/%m/%Y')})\n"
-        
-        body_content = f"""Bonjour,
+    from .email_backend import get_connection
+
+    rule = NotificationRule.objects.get(id=rule_id)  # DoesNotExist -> tâche en échec
+    email_settings = EmailSettings.get_settings()
+
+    if not email_settings.enable_notifications:
+        return 'Notifications désactivées dans les paramètres : aucun envoi'
+    if not rule.is_active:
+        return f'Règle {rule.name} inactive : aucun envoi'
+
+    # Récupérer les certificats selon la règle
+    certificates = Certificate.objects.filter(
+        archived=False,
+        status__in=['active', 'expiring_soon'],
+        days_remaining__lte=rule.days_before_expiration,
+        days_remaining__gte=0
+    )
+
+    # Appliquer les filtres de la règle
+    if rule.filter_by_environment:
+        certificates = certificates.filter(environment=rule.filter_by_environment)
+
+    if rule.filter_by_issuer:
+        certificates = certificates.filter(issuer__icontains=rule.filter_by_issuer)
+
+    certificates = list(certificates.order_by('days_remaining'))
+    if not certificates:
+        return f'Aucun certificat trouvé pour la règle {rule.name}'
+
+    # Préparer les destinataires
+    recipients = rule.get_recipients_list()
+    if not recipients:
+        recipients = email_settings.default_recipients.split('\n')
+        recipients = [email.strip() for email in recipients if email.strip()]
+
+    if not recipients:
+        return 'Aucun destinataire configuré'
+
+    if len(certificates) == 1:
+        subject = rule.email_subject
+    else:
+        subject = f"{rule.email_subject} - {len(certificates)} certificats"
+
+    # Créer le contenu email
+    cert_list = ""
+    for cert in certificates:
+        cert_list += f"- {cert.common_name} (Expire le {cert.valid_until.strftime('%d/%m/%Y')})\n"
+
+    body_content = f"""Bonjour,
 
 Voici la liste des certificats arrivant à échéance dans les {rule.days_before_expiration} prochains jours :
 
@@ -227,43 +251,45 @@ Message automatique – merci de ne pas répondre.
 
 Cordialement,
 CertiTrack"""
-        
-        # Envoyer l'email
-        connection = get_connection()
+
+    try:
         email = EmailMessage(
-            subject=rule.email_subject,
+            subject=subject,
             body=body_content,
             from_email=f'{email_settings.from_name} <{email_settings.from_email}>',
             to=recipients,
-            connection=connection
+            connection=get_connection()
         )
         email.encoding = 'utf-8'
         email.content_subtype = 'plain'
         email.send(fail_silently=False)
-        
-        # Logger le succès pour chaque certificat
+    except Exception as e:
         for cert in certificates:
             NotificationLog.objects.create(
                 certificate=cert,
                 rule=rule,
-                status='sent',
-                message=f'Alerte groupée envoyée pour {certificates.count()} certificat(s)'
+                notification_type='email',
+                status='failed',
+                recipients='\n'.join(recipients),
+                subject=subject,
+                error_message=str(e)
             )
-        
-        return f'Alerte de la règle {rule.name} envoyée pour {certificates.count()} certificat(s)'
-        
-    except Exception as e:
-        # Logger l'erreur
-        try:
-            NotificationLog.objects.create(
-                rule=rule,
-                status='error',
-                message=str(e)
-            )
-        except:
-            pass
-        
-        return f'Erreur lors de l\'envoi de la règle {rule_id}: {str(e)}'
+        logger.exception("Échec de l'envoi de la règle %s", rule.name)
+        raise
+
+    # Logger le succès pour chaque certificat
+    for cert in certificates:
+        NotificationLog.objects.create(
+            certificate=cert,
+            rule=rule,
+            notification_type='email',
+            status='sent',
+            recipients='\n'.join(recipients),
+            subject=subject,
+            message=f'Alerte groupée envoyée pour {len(certificates)} certificat(s)'
+        )
+
+    return f'Alerte de la règle {rule.name} envoyée pour {len(certificates)} certificat(s)'
 
 
 @shared_task(name='notifications.tasks.send_certificate_alert')
@@ -350,15 +376,15 @@ CertiTrack"""
             status='sent',
             recipients='\n'.join(recipients),
             subject=rule.email_subject,
-            message=text_content
+            message=body_content
         )
         
         return f'Alerte envoyée pour {certificate.common_name}'
         
-    except Certificate.DoesNotExist:
-        return f'Certificat {certificate_id} introuvable'
-    except NotificationRule.DoesNotExist:
-        return f'Règle {rule_id} introuvable'
+    except (Certificate.DoesNotExist, NotificationRule.DoesNotExist):
+        logger.error('send_certificate_alert : certificat %s ou règle %s introuvable',
+                     certificate_id, rule_id)
+        raise
     except Exception as e:
         # Logger l'erreur
         if 'certificate' in locals() and 'rule' in locals():
@@ -371,7 +397,8 @@ CertiTrack"""
                 subject=rule.email_subject if 'rule' in locals() else '',
                 error_message=str(e)
             )
-        return f'Erreur: {str(e)}'
+        logger.exception("Échec de l'alerte pour le certificat %s", certificate_id)
+        raise
 
 
 @shared_task(name='notifications.tasks.test_email_configuration')
@@ -411,6 +438,7 @@ CertiTrack - Gestion des Certificats SSL/TLS
         
         return f'Email de test envoyé à {recipient_email}'
         
-    except Exception as e:
-        return f'Erreur lors de l\'envoi: {str(e)}'
+    except Exception:
+        logger.exception("Échec de l'email de test vers %s", recipient_email)
+        raise
 

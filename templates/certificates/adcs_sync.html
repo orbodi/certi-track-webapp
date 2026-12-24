@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+
+{% block title %}Synchronisation AD CS - CertiTrack{% endblock %}
+
+{% block content %}
+<div class="container">
+    <h1 class="display-6"><i class="bi bi-arrow-repeat"></i> Synchronisation AD CS</h1>
+    <p class="lead">Récupère automatiquement les certificats émis par votre autorité de certification.</p>
+
+    <div class="card shadow-sm mb-4">
+        <div class="card-body">
+            {% if configured %}
+            <p class="mb-3">Serveur : <strong>{{ adcs_url }}</strong></p>
+            <form method="post">
+                {% csrf_token %}
+                <button type="submit" class="btn btn-primary" {% if running %}disabled{% endif %}>
+                    <i class="bi bi-arrow-repeat"></i> {% if running %}Synchronisation en cours…{% else %}Synchroniser maintenant{% endif %}
+                </button>
+                <a href="{% url 'notifications:celery_schedules' %}" class="btn btn-outline-secondary">
+                    <i class="bi bi-clock"></i> Modifier l'horaire
+                </a>
+            </form>
+            {% else %}
+            <div class="alert alert-warning mb-0">
+                AD CS n'est pas encore configuré. Renseignez <code>ADCS_USERNAME</code> et
+                <code>ADCS_PASSWORD</code> dans le fichier <code>.env</code> du serveur
+                (voir <code>.env.example</code>), puis redémarrez l'application.
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <h2 class="h5">Dernières synchronisations</h2>
+    <div class="table-responsive">
+        <table class="table table-hover">
+            <thead class="table-light">
+                <tr><th>Début</th><th>Statut</th><th>Nouveaux</th><th>Complétés</th><th>Archivés</th><th>Détail</th></tr>
+            </thead>
+            <tbody>
+                {% for run in runs %}
+                <tr>
+                    <td>{{ run.started_at|date:"d/m/Y H:i" }}</td>
+                    <td><span class="badge bg-{{ run.color }}">{{ run.get_status_display }}</span></td>
+                    <td>{{ run.created }}</td>
+                    <td>{{ run.updated }}</td>
+                    <td>{{ run.archived }}</td>
+                    <td><small>{{ run.message|default:"-" }}</small></td>
+                </tr>
+                {% empty %}
+                <tr><td colspan="6" class="text-center text-muted py-4">Aucune synchronisation pour le moment</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
